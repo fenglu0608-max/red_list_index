@@ -1,50 +1,43 @@
 # ============================================================
-# Species distribution classification with island-category sensitivity
+# Species distribution classification with threshold sensitivity
 # ============================================================
 #
-# Main purpose:
-# This script overlays BirdLife bird range maps with mainland polygons and the
-# updated global island vector. It calculates how much of each species'
-# breeding/resident native range overlaps continental mainland and different
-# island masks.
+# Purpose:
+#   Overlay native resident/breeding BirdLife ranges with islands and mainland.
+#   Calculate overlap areas and classify species under four threshold settings.
 #
-# Main island definition:
-#   Use only oceanic islands and land-bridge islands.
-#   Exclude polygons classified as mainland islands.
+# Land definitions:
+#   Islands: category = oceanic_is or land_bridg.
+#   Mainland: original Mainlands polygons plus category = mainland_i.
+#   Use the final category field, not the separate buffer or delta flags.
+#   Union mainland polygons to avoid counting overlapping mainland areas twice.
+#   Retain ice-covered and Arctic islands in all four threshold settings.
 #
-# Sensitivity analysis:
-#   In addition to the all-island result, calculate a stricter island mask that
-#   excludes ice-covered islands and Arctic islands.
+# Thresholds (applied symmetrically to island and continental species):
+#   Main analysis: own-land proportion >= 99%, other-land area <= 1 km2.
+#   Sensitivity 1: own-land proportion = 100%, other-land area = 0 km2.
+#   Sensitivity 2: own-land proportion > 95%, other-land area < 5 km2.
+#   Sensitivity 3: own-land proportion > 90%, other-land area < 10 km2.
+#   Proportion denominator = included island area + mainland area.
+#   This denominator is not the full BirdLife range polygon area.
 #
-# Main overlap areas:
-#   1. continental mainland
-#   2. included islands = oceanic islands + land-bridge islands
-#   3. oceanic islands
-#   4. land-bridge islands
-#   5. non-ice and non-Arctic included islands
+# Inputs under ~/island_bird_project:
+#   data/species/BOTW_2025.gpkg: layer all_species.
+#   data/vectors/global_islands_rli.gpkg: layer global_islands_rli.
+#   data/vectors/GlbIslands.gdb: layer Mainlands.
 #
-# Input data on the server:
-#   BOTW_2025.gpkg
-#     BirdLife range maps.
+# Outputs under output/global_island_threshold_sensitivity_chunks:
+#   all_species_island_category_sensitivity_jobXXX.csv: areas and classifications.
+#   area_failed_species_jobXXX.csv: species with any missing overlap area.
+#   classification_counts_jobXXX.csv: counts for each threshold setting.
+#   Outputs are per job; combine jobs separately for global totals.
 #
-#   global_islands_rli.gpkg, layer global_islands_rli
-#     Updated island layer.
-#     category separates oceanic_is, land_bridg, and mainland_i polygons.
-#     oceanic_is and land_bridg are used as the island mask.
-#     mainland_i polygons are excluded from island-area analysis.
-#     ice separates ice-covered and non-ice islands.
-#     Arctic_isl marks islands falling inside the Arctic region.
-#
-#   GlbIslands.gdb, layer Mainlands
-#     Mainland polygons used to calculate mainland overlap area.
-#
-# Output:
-#   One CSV per SLURM array job with species-level areas and classification.
-#   An additional CSV contains area-failed species.
-#
-# Notes:
-#   The script runs as a SLURM array. Each task processes a subset of species.
-#   All areas are calculated in EPSG:6933, a global equal-area projection.
+# Processing:
+#   SLURM array, default 100 species per job and 10 species per overlap batch.
+#   Areas are calculated in EPSG:6933 and converted from m2 to km2.
+#   Species-level merge errors are logged and skipped.
+#   Overlap batch errors are logged and recorded as NA for the affected batch.
+#   Skipped merge failures are not included in the output CSV files.
 # ============================================================
 
 library(sf)
@@ -78,9 +71,8 @@ island_gpkg <- file.path(project_dir, "data", "vectors", "global_islands_rli.gpk
 island_layer <- "global_islands_rli"
 
 out_dir <- file.path(project_dir, "output")
-chunk_out_dir <- file.path(out_dir, "global_island_category_sensitivity_chunks")
+chunk_out_dir <- file.path(out_dir, "global_island_threshold_sensitivity_chunks")
 
-dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 dir.create(chunk_out_dir, showWarnings = FALSE, recursive = TRUE)
 
 # EPSG:6933 = World Cylindrical Equal Area.
@@ -88,15 +80,13 @@ dir.create(chunk_out_dir, showWarnings = FALSE, recursive = TRUE)
 equal_area_crs <- 6933
 
 # ------------------------------------------------------------
-# 3. BirdLife filters and SLURM array settings
+# 3. SLURM array settings and logging
 # ------------------------------------------------------------
 
 # BirdLife filters:
 # presence = 1 keeps extant ranges.
 # origin = 1 keeps native ranges.
 # seasonal = 1 and 2 keep resident and breeding ranges.
-# Small mainland overlaps can come from boundary mismatch or coastline precision.
-mainland_tol_km2 <- 1
 
 array_id <- as.integer(Sys.getenv("SLURM_ARRAY_TASK_ID", "1"))
 species_per_job <- as.integer(Sys.getenv("SPECIES_PER_JOB", "100"))
@@ -110,12 +100,8 @@ log_msg <- function(...) {
   message(format(Sys.time(), "%Y-%m-%d %H:%M:%S"), " | ", ...)
 }
 
-if (!file.exists(bird_path)) stop("BirdLife GeoPackage not found: ", bird_path)
-if (!file.exists(island_gpkg)) stop("Island GeoPackage not found: ", island_gpkg)
-if (!dir.exists(mainland_gdb)) stop("Mainland geodatabase not found: ", mainland_gdb)
-
 # ------------------------------------------------------------
-# 4. Read BirdLife range polygons for this array job
+# 4. Read and prepare BirdLife range polygons
 # ------------------------------------------------------------
 
 # Inner query:
@@ -123,25 +109,14 @@ if (!dir.exists(mainland_gdb)) stop("Mainland geodatabase not found: ", mainland
 #
 # Outer query:
 #   Reads all BirdLife range polygons for those selected species.
-bird_query <- paste0("
-  SELECT sisid, sci_name, presence, origin, seasonal, geom
-  FROM all_species
-  WHERE presence = 1
-    AND origin = 1
-    AND seasonal IN (1, 2)
-    AND sisid IN (
-      SELECT sisid FROM (
-        SELECT DISTINCT sisid
-        FROM all_species
-        WHERE presence = 1
-          AND origin = 1
-          AND seasonal IN (1, 2)
-        ORDER BY sisid
-        LIMIT ", species_per_job, "
-        OFFSET ", offset_n, "
-      )
-    )
-")
+# Keep extant, native, resident or breeding polygons only.
+range_filter <- "presence = 1 AND origin = 1 AND seasonal IN (1, 2)"
+bird_query <- sprintf("
+  SELECT sisid, sci_name, geom FROM all_species
+  WHERE %s AND sisid IN (
+    SELECT DISTINCT sisid FROM all_species WHERE %s
+    ORDER BY sisid LIMIT %d OFFSET %d
+  )", range_filter, range_filter, species_per_job, offset_n)
 
 log_msg("Reading BirdLife data for ", job_label)
 
@@ -163,62 +138,29 @@ birds_features <- birds_features[!st_is_empty(birds_features), ] %>%
   st_transform(equal_area_crs)
 
 # ------------------------------------------------------------
-# 5. Dissolve BirdLife polygons by species
+# 5. Merge range polygons by species
 # ------------------------------------------------------------
 
-# BirdLife may contain multiple range polygons for the same species.
-# This function combines all polygons belonging to one species into one
-# species-level geometry.
-dissolve_species <- function(species_polygons) {
-  species_id <- species_polygons$sisid[1]
-  scientific_name <- species_polygons$sci_name[1]
-
-# First attempt: dissolve polygons using st_union().
-  dissolved_geometry <- tryCatch(
-    st_union(st_geometry(species_polygons)),
-    error = function(e) NULL
-  )
-
-# Fallback: st_buffer(0) sometimes repairs topology problems, then union again.
-  if (is.null(dissolved_geometry)) {
-    repaired_polygons <- tryCatch(st_buffer(species_polygons, 0), error = function(e) NULL)
-
-    if (!is.null(repaired_polygons)) {
-      dissolved_geometry <- tryCatch(
-        st_union(st_geometry(st_make_valid(repaired_polygons))),
-        error = function(e) NULL
-      )
-    }
-  }
-
-  if (is.null(dissolved_geometry)) return(NULL)
-
-  dissolved_geometry <- st_make_valid(dissolved_geometry)
-
-# st_make_valid() or st_union() can sometimes return a geometry collection
-# containing polygons, lines, or points. Only polygons are useful for area
-# calculation, so keep polygon components only.
-  if (!inherits(dissolved_geometry, "sfc_POLYGON") &&
-      !inherits(dissolved_geometry, "sfc_MULTIPOLYGON")) {
-    dissolved_geometry <- st_collection_extract(dissolved_geometry, "POLYGON")
-  }
-
-  dissolved_geometry <- dissolved_geometry[!st_is_empty(dissolved_geometry)]
-  if (length(dissolved_geometry) == 0) return(NULL)
-
-  st_sf(
-    sisid = species_id,
-    sci_name = scientific_name,
-    geometry = dissolved_geometry,
-    crs = st_crs(species_polygons)
-  )
+# Merge ranges by species; skip species whose geometry cannot be merged.
+# Split by SIS ID so that a merge error affects only one species.
+species_list <- split(birds_features, birds_features$sisid)
+merged_species <- list()
+for (id in names(species_list)) {
+  merged_species[[id]] <- tryCatch({
+    species_list[[id]] %>%
+      group_by(sisid) %>%
+      summarise(sci_name = first(sci_name), .groups = "drop") %>%
+      st_make_valid() %>%
+      st_collection_extract("POLYGON")
+  }, error = function(e) {
+    log_msg("Skipped species ", id, ": ", conditionMessage(e))
+    NULL
+  })
 }
-
-birds_species <- split(birds_features, birds_features$sisid) %>%
-  lapply(dissolve_species) %>%
-  Filter(Negate(is.null), .) %>%
-  do.call(rbind, .) %>%
-  st_make_valid()
+if (!length(merged_species)) stop("No species could be merged in this job.")
+birds_species <- do.call(rbind, merged_species)
+birds_species <- birds_species[!st_is_empty(birds_species), ]
+rm(species_list, merged_species)
 
 # Total range area is calculated after dissolving each species.
 birds_species$total_range_area_km2 <- as.numeric(st_area(birds_species)) / 1e6
@@ -229,7 +171,7 @@ rm(birds_features)
 gc()
 
 # ------------------------------------------------------------
-# 6. Read updated island and mainland layers
+# 6. Prepare island and mainland polygons
 # ------------------------------------------------------------
 
 # Read the island layer, remove empty geometries, repair geometries, and
@@ -238,319 +180,158 @@ island_all <- st_read(island_gpkg, layer = island_layer, quiet = FALSE)
 
 island_all <- island_all %>%
   .[!st_is_empty(.), ] %>%
-  mutate(
-    ice = as.integer(ice),
-    arctic_isl = as.integer(Arctic_isl)
-  ) %>%
   st_make_valid() %>%
   st_transform(equal_area_crs)
 
-log_msg("Island polygons total: ", nrow(island_all))
-log_msg("Included island polygons, oceanic + land-bridge: ",
-        sum(island_all$category %in% c("oceanic_is", "land_bridg"), na.rm = TRUE))
-log_msg("Excluded mainland-island polygons: ",
-        sum(island_all$category == "mainland_i", na.rm = TRUE))
-# ------------------------------------------------------------
-# 8. Calculate island overlap areas by mask type
-# ------------------------------------------------------------
-
-# Four island masks are calculated with the same direct code below.
-masks <- list(
-  included_island_area = island_all %>%
-    filter(category %in% c("oceanic_is", "land_bridg")),
-  oceanic_island_area = island_all %>%
-    filter(category == "oceanic_is"),
-  landbridge_island_area = island_all %>%
-    filter(category == "land_bridg"),
-  non_ice_non_arctic_island_area = island_all %>%
-    filter(
-      category %in% c("oceanic_is", "land_bridg"),
-      ice == 0,
-      arctic_isl == 0
-    )
-)
-
-area_results <- vector("list", length(masks))
-area_names <- paste0(names(masks), "_km2")
-
-for (mask_index in seq_along(masks)) {
-  current_mask <- masks[[mask_index]]
-  current_area_name <- area_names[mask_index]
-  log_msg("Calculating ", current_area_name, "...")
-
-  spatial_hits <- st_intersects(birds_species, current_mask)
-  overlapping_species_rows <- which(lengths(spatial_hits) > 0)
-
-  species_chunks <- split(
-    overlapping_species_rows,
-    ceiling(seq_along(overlapping_species_rows) / chunk_size)
-  )
-  chunk_area_results <- vector("list", length(species_chunks))
-
-  for (chunk_index in seq_along(species_chunks)) {
-    log_msg(
-      "Calculating ", current_area_name,
-      " chunk ", chunk_index, " / ", length(species_chunks)
-    )
-
-    species_rows <- species_chunks[[chunk_index]]
-    species_chunk <- birds_species[species_rows, ]
-    mask_rows <- unique(unlist(spatial_hits[species_rows]))
-
-    overlap_geometry <- tryCatch(
-      st_intersection(species_chunk, current_mask[mask_rows, ]),
-      error = function(e) NULL
-    )
-
-    if (is.null(overlap_geometry)) {
-      chunk_area_results[[chunk_index]] <- data.frame(
-        sisid = species_chunk$sisid,
-        area_km2 = NA_real_
-      )
-      next
-    }
-
-    overlap_geometry <- st_collection_extract(overlap_geometry, "POLYGON")
-    overlap_geometry <- overlap_geometry[!st_is_empty(overlap_geometry), ]
-
-    if (nrow(overlap_geometry) == 0) {
-      chunk_area_results[[chunk_index]] <- data.frame(
-        sisid = species_chunk$sisid,
-        area_km2 = 0
-      )
-      next
-    }
-
-    species_area_chunk <- overlap_geometry %>%
-      mutate(area_km2 = as.numeric(st_area(.)) / 1e6) %>%
-      st_drop_geometry() %>%
-      group_by(sisid) %>%
-      summarise(area_km2 = sum(area_km2, na.rm = TRUE), .groups = "drop")
-
-    chunk_area_results[[chunk_index]] <- data.frame(sisid = species_chunk$sisid) %>%
-      left_join(species_area_chunk, by = "sisid") %>%
-      mutate(area_km2 = coalesce(area_km2, 0))
-  }
-
-  area_results[[mask_index]] <- bind_rows(
-    bind_rows(chunk_area_results),
-    data.frame(
-      sisid = setdiff(
-        birds_species$sisid,
-        birds_species$sisid[overlapping_species_rows]
-      ),
-      area_km2 = 0
-    )
-  )
-  names(area_results[[mask_index]])[2] <- current_area_name
-}
-
-included_island_area <- area_results[[1]]
-oceanic_island_area <- area_results[[2]]
-landbridge_island_area <- area_results[[3]]
-non_ice_non_arctic_island_area <- area_results[[4]]
-
-rm(masks, area_results)
-
-rm(island_all)
-gc()
-
-# ------------------------------------------------------------
-# 9. Calculate mainland overlap area
-# ------------------------------------------------------------
+# Use existing island flags; do not generate or add buffer geometry.
+island_all$to_mainland <- island_all$category == "mainland_i"
+mainland_additions <- island_all[island_all$to_mainland, ]
+log_msg("Island polygons reassigned to mainland: ", nrow(mainland_additions))
+island_all <- island_all[!island_all$to_mainland, ]
 
 log_msg("Reading mainland polygons...")
 mainlands <- st_read(mainland_gdb, layer = "Mainlands", quiet = FALSE)
+# Retain geometry only; mainland attributes are not needed for overlap areas.
 mainlands <- st_sf(geometry = st_geometry(mainlands), crs = st_crs(mainlands)) %>%
   .[!st_is_empty(.), ] %>%
   st_make_valid() %>%
   st_transform(equal_area_crs)
 
-log_msg("Calculating mainland area...")
-mainland_spatial_hits <- st_intersects(birds_species, mainlands)
-mainland_overlapping_species_rows <- which(lengths(mainland_spatial_hits) > 0)
+# Union prevents double counting where reassigned islands overlap Mainlands.
+mainlands <- st_sf(geometry = st_union(c(
+  st_geometry(mainlands), st_geometry(mainland_additions))))
+rm(mainland_additions)
 
-if (!length(mainland_overlapping_species_rows)) {
-  mainland_area <- data.frame(
-    sisid = birds_species$sisid,
-    mainland_area_km2 = 0
-  )
-} else {
-  mainland_species_chunks <- split(
-    mainland_overlapping_species_rows,
-    ceiling(seq_along(mainland_overlapping_species_rows) / chunk_size)
-  )
-  mainland_chunk_area_results <- vector("list", length(mainland_species_chunks))
+# ------------------------------------------------------------
+# 7. Calculate overlap areas in batches
+# ------------------------------------------------------------
+masks <- list(
+  mainland_area = mainlands,
+  included_island_area = island_all %>%
+    filter(category %in% c("oceanic_is", "land_bridg")),
+  oceanic_island_area = island_all %>% filter(category == "oceanic_is"),
+  landbridge_island_area = island_all %>% filter(category == "land_bridg")
+)
 
-  for (chunk_index in seq_along(mainland_species_chunks)) {
-    log_msg(
-      "Calculating mainland area chunk ", chunk_index,
-      " / ", length(mainland_species_chunks)
-    )
+area_results <- list()
 
-    species_rows <- mainland_species_chunks[[chunk_index]]
-    species_chunk <- birds_species[species_rows, ]
-    mainland_rows <- unique(unlist(mainland_spatial_hits[species_rows]))
-
-    overlap_geometry <- tryCatch(
-      st_intersection(species_chunk, mainlands[mainland_rows, ]),
-      error = function(e) NULL
-    )
-
-    if (is.null(overlap_geometry)) {
-      mainland_chunk_area_results[[chunk_index]] <- data.frame(
-        sisid = species_chunk$sisid,
-        area_km2 = NA_real_
-      )
-      next
-    }
-
-    overlap_geometry <- st_collection_extract(overlap_geometry, "POLYGON")
-    overlap_geometry <- overlap_geometry[!st_is_empty(overlap_geometry), ]
-
-    if (nrow(overlap_geometry) == 0) {
-      mainland_chunk_area_results[[chunk_index]] <- data.frame(
-        sisid = species_chunk$sisid,
-        area_km2 = 0
-      )
-      next
-    }
-
-    mainland_area_chunk <- overlap_geometry %>%
-      mutate(area_km2 = as.numeric(st_area(.)) / 1e6) %>%
-      st_drop_geometry() %>%
-      group_by(sisid) %>%
-      summarise(area_km2 = sum(area_km2, na.rm = TRUE), .groups = "drop")
-
-    mainland_chunk_area_results[[chunk_index]] <- data.frame(sisid = species_chunk$sisid) %>%
-      left_join(mainland_area_chunk, by = "sisid") %>%
-      mutate(area_km2 = coalesce(area_km2, 0))
+for (mask_name in names(masks)) {
+  mask <- masks[[mask_name]]
+  # Find candidate intersections before calculating their areas.
+  hits <- st_intersects(birds_species, mask)
+  rows <- which(lengths(hits) > 0)
+  chunks <- split(rows, ceiling(seq_along(rows) / chunk_size))
+  # Species without intersections retain an overlap area of zero.
+  areas <- rep(0, nrow(birds_species))
+  
+  for (idx in chunks) {
+    areas[idx] <- tryCatch({
+      overlap <- st_intersection(birds_species[idx, ], mask[unique(unlist(hits[idx])), ])
+      overlap <- st_collection_extract(overlap, "POLYGON")
+      # Sum polygon areas by species, then restore the species row order.
+      totals <- overlap %>%
+        mutate(area = as.numeric(st_area(.)) / 1e6) %>%
+        st_drop_geometry() %>%
+        group_by(sisid) %>%
+        summarise(area = sum(area), .groups = "drop")
+      coalesce(totals$area[match(birds_species$sisid[idx], totals$sisid)], 0)
+    }, error = function(e) {
+      log_msg(mask_name, ": ", conditionMessage(e))
+      # A failed batch gets NA, not zero. Continue with the next batch.
+      rep(NA_real_, length(idx))
+    })
   }
-
-  mainland_area_hits <- bind_rows(mainland_chunk_area_results) %>%
-    rename(mainland_area_km2 = area_km2)
-
-  mainland_nonoverlap_species_ids <- setdiff(
-    birds_species$sisid,
-    birds_species$sisid[mainland_overlapping_species_rows]
-  )
-
-  mainland_area_absent <- data.frame(
-    sisid = mainland_nonoverlap_species_ids,
-    mainland_area_km2 = rep(0, length(mainland_nonoverlap_species_ids))
-  )
-
-  mainland_area <- bind_rows(
-    mainland_area_hits,
-    mainland_area_absent
-  )
+  
+  area_results[[mask_name]] <- data.frame(sisid = birds_species$sisid, area = areas)
+  names(area_results[[mask_name]])[2] <- paste0(mask_name, "_km2")
 }
 
-rm(mainlands)
+rm(masks)
+
+rm(island_all, mainlands)
 gc()
 
 # ------------------------------------------------------------
-# 10. Build final species-level table
+# 8. Define the classification rules
 # ------------------------------------------------------------
 
-# Vectorised helper used for both main and sensitivity classifications.
-classify_land_distribution <- function(island_area, mainland_area, island_prop, mainland_prop, failed) {
+# Rules are evaluated in order; an unmatched species remains NA.
+classify_land_distribution <- function(island_area, mainland_area, prop_cut,
+                                       area_tol, mode = "inclusive") {
+  failed <- is.na(island_area) | is.na(mainland_area)
+  land_area <- island_area + mainland_area
+  island_prop <- ifelse(land_area > 0, island_area / land_area, NA_real_)
+  mainland_prop <- ifelse(land_area > 0, mainland_area / land_area, NA_real_)
+  # exact: =100% and =0; strict: > and <; inclusive: >= and <=.
+  if (mode == "exact") {
+    island_ok <- island_prop == 1 & mainland_area == 0
+    mainland_ok <- mainland_prop == 1 & island_area == 0
+  } else if (mode == "strict") {
+    island_ok <- island_prop > prop_cut & mainland_area < area_tol
+    mainland_ok <- mainland_prop > prop_cut & island_area < area_tol
+  } else {
+    island_ok <- island_prop >= prop_cut & mainland_area <= area_tol
+    mainland_ok <- mainland_prop >= prop_cut & island_area <= area_tol
+  }
+  # First matching rule wins; shared species require positive areas on both.
   case_when(
     failed ~ "area_failed",
-    island_area > 0 & mainland_area <= mainland_tol_km2 & island_prop >= 0.99 ~ "Island species",
-    mainland_area > 0 & island_area <= mainland_tol_km2 & mainland_prop >= 0.99 ~ "Continent species",
+    island_area > 0 & island_ok ~ "Island species",
+    mainland_area > 0 & mainland_ok ~ "Continent species",
     island_area > 0 & mainland_area > 0 ~ "Island-continent shared",
     TRUE ~ NA_character_
   )
 }
 
-species_result <- birds_species %>%
-  st_drop_geometry() %>%
-  select(sisid, sci_name, total_range_area_km2) %>%
-  left_join(mainland_area, by = "sisid") %>%
-  left_join(included_island_area, by = "sisid") %>%
-  left_join(oceanic_island_area, by = "sisid") %>%
-  left_join(landbridge_island_area, by = "sisid") %>%
-  left_join(non_ice_non_arctic_island_area, by = "sisid") %>%
+# ------------------------------------------------------------
+# 9. Build the species table and apply all four thresholds
+# ------------------------------------------------------------
+species_result <- st_drop_geometry(birds_species)
+for (area_table in area_results) {
+  species_result <- left_join(species_result, area_table, by = "sisid")
+}
+
+species_result <- species_result %>%
   mutate(
-# Land area for the main analysis includes mainland plus included islands
-# (oceanic + land-bridge). Mainland-island polygons are not counted here.
     land_area_all_islands_km2 = mainland_area_km2 + included_island_area_km2,
-
-# Land area for the sensitivity analysis includes mainland plus only
-# non-ice and non-Arctic included islands.
-    land_area_non_ice_non_arctic_km2 = mainland_area_km2 + non_ice_non_arctic_island_area_km2,
-
-# Island proportion relative to terrestrial area in the main analysis.
-    included_island_prop_land = ifelse(
-      land_area_all_islands_km2 > 0,
-      included_island_area_km2 / land_area_all_islands_km2,
-      NA_real_
-    ),
-
-# Island proportion relative to terrestrial area in the non-ice non-Arctic
-# sensitivity analysis.
-    non_ice_non_arctic_island_prop_land = ifelse(
-      land_area_non_ice_non_arctic_km2 > 0,
-      non_ice_non_arctic_island_area_km2 / land_area_non_ice_non_arctic_km2,
-      NA_real_
-    ),
-
-# Island-only proportions, useful for checking whether a species' island
-# range is mainly oceanic, land-bridge, ice-covered, or Arctic.
-    oceanic_prop_included_island = ifelse(
-      included_island_area_km2 > 0,
-      oceanic_island_area_km2 / included_island_area_km2,
-      NA_real_
-    ),
-    landbridge_prop_included_island = ifelse(
-      included_island_area_km2 > 0,
-      landbridge_island_area_km2 / included_island_area_km2,
-      NA_real_
-    ),
-    any_area_failed = is.na(mainland_area_km2) |
-      is.na(included_island_area_km2) |
-      is.na(oceanic_island_area_km2) |
-      is.na(landbridge_island_area_km2) |
-      is.na(non_ice_non_arctic_island_area_km2),
-
-# Main analysis: oceanic + land-bridge islands, including ice and Arctic.
+    included_island_prop_land = ifelse(land_area_all_islands_km2 > 0,
+                                       included_island_area_km2 / land_area_all_islands_km2, NA_real_),
+    # Flag any failed area; classification itself uses total islands and mainland.
+    any_area_failed = is.na(mainland_area_km2) | is.na(included_island_area_km2) |
+      is.na(oceanic_island_area_km2) | is.na(landbridge_island_area_km2),
     land_distribution_class_all_islands = classify_land_distribution(
-      island_area = included_island_area_km2,
-      mainland_area = mainland_area_km2,
-      island_prop = included_island_prop_land,
-      mainland_prop = 1 - included_island_prop_land,
-      failed = any_area_failed
-    ),
-
-# Sensitivity analysis: only non-ice and non-Arctic oceanic/land-bridge islands.
-    land_distribution_class_non_ice_non_arctic = classify_land_distribution(
-      island_area = non_ice_non_arctic_island_area_km2,
-      mainland_area = mainland_area_km2,
-      island_prop = non_ice_non_arctic_island_prop_land,
-      mainland_prop = 1 - non_ice_non_arctic_island_prop_land,
-      failed = any_area_failed
-    )
+      included_island_area_km2, mainland_area_km2, 0.99, 1),
+    class_100pct_0km2 = classify_land_distribution(
+      included_island_area_km2, mainland_area_km2, 1, 0, "exact"),
+    class_gt95pct_lt5km2 = classify_land_distribution(
+      included_island_area_km2, mainland_area_km2, 0.95, 5, "strict"),
+    class_gt90pct_lt10km2 = classify_land_distribution(
+      included_island_area_km2, mainland_area_km2, 0.90, 10, "strict")
   ) %>%
-  arrange(land_distribution_class_all_islands, mainland_area_km2, included_island_area_km2, sci_name)
-
-# Tables for quick checks.
-area_failed_species <- species_result %>%
-  filter(any_area_failed)
+  arrange(land_distribution_class_all_islands, sci_name)
 
 # ------------------------------------------------------------
-# 11. Write output tables
+# 10. Count species under each threshold setting
 # ------------------------------------------------------------
+# Counts include NA classifications and area_failed entries when present.
+class_columns <- c("land_distribution_class_all_islands", "class_100pct_0km2",
+                   "class_gt95pct_lt5km2", "class_gt90pct_lt10km2")
+count_tables <- list()
+for (column in class_columns) {
+  count_tables[[column]] <- species_result %>%
+    count(classification = .data[[column]], name = "n_species") %>%
+    mutate(scenario = column, .before = 1)
+}
+classification_counts <- bind_rows(count_tables)
+fwrite(classification_counts, file.path(chunk_out_dir,
+                                        paste0("classification_counts_", job_label, ".csv")))
 
-fwrite(
-  species_result,
-  file.path(chunk_out_dir, paste0("all_species_island_category_sensitivity_", job_label, ".csv"))
-)
+# ------------------------------------------------------------
+# 11. Save species-level results
+# ------------------------------------------------------------
+fwrite(species_result, file.path(chunk_out_dir,
+                                 paste0("all_species_island_category_sensitivity_", job_label, ".csv")))
+fwrite(filter(species_result, any_area_failed), file.path(chunk_out_dir,
+                                                          paste0("area_failed_species_", job_label, ".csv")))
+log_msg("Analysis finished. Output folder: ", chunk_out_dir)
 
-fwrite(
-  area_failed_species,
-  file.path(chunk_out_dir, paste0("area_failed_species_", job_label, ".csv"))
-)
-
-log_msg("Analysis finished.")
-log_msg("Output folder: ", chunk_out_dir)
