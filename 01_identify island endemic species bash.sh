@@ -1,4 +1,3 @@
-
 #!/bin/bash
 #SBATCH --job-name=island_threshold
 #SBATCH --partition=regularmedium
@@ -19,4 +18,4 @@ export CHUNK_SIZE=10
 
 RSCRIPT="/cvmfs/hpc.rug.nl/versions/2023.01/rocky8/x86_64/amd/zen3/software/R/4.2.1-foss-2022a/bin/Rscript"
 
-"$RSCRIPT" island_bird_threshold_sensitivity.R
+"$RSCRIPT" island_threshold_new_category.R
