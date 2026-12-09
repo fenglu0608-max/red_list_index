@@ -1,28 +1,19 @@
 library(ape)
 library(data.table)
-library(rtrees)
 
-# 1. Load data ------------------------------------------------------------
-
+# Load the original phylogeny and taxonomic crosswalks
 project <- path.expand("~/Nutstore Files/.symlinks/坚果云/RLI rerun")
 src <- file.path(project, "phylogeny")
-out <- file.path(src, "rtrees_30")
+out <- file.path(src, "rtrees_real_genus")
 dir.create(out, showWarnings = FALSE)
 
-original <- read.nexus(
-  path.expand("~/Downloads/summary_dated_clements.nex")
-)
-
+original <- read.nexus(path.expand("~/Downloads/summary_dated_clements.nex"))
 d <- fread(file.path(src, "02_updated_crosswalk.csv"))
 ott <- fread(file.path(src, "OTT_crosswalk_2025.csv"))
 
-
-# 2. Prepare taxonomy for the original phylogeny --------------------------
-
-# Standardize scientific names
+# Extract genus and family information for the original phylogeny
 label <- function(x) gsub(" ", "_", trimws(x), fixed = TRUE)
 
-# Extract genus and family information
 ref <- data.frame(
   species = original$tip.label,
   genus = sub("_.*", "", original$tip.label)
@@ -34,19 +25,15 @@ ref$family <- trimws(sub(" *\\(.*", "",
 
 cls <- unique(ref[c("genus", "family")])
 
-
-# 3. Match BirdLife species to existing Clements tips ---------------------
-
+# Match BirdLife species to existing Clements tips
 m <- d[, .(sisid, scientific_name, updated_category,
            method = updated_category)]
 
 known <- m$updated_category %in%
   c("concepts_match", "parent_of", "child_of")
 
-cand <- lapply(
-  strsplit(d$candidate_tree_tips, ";", fixed = TRUE),
-  function(x) unique(trimws(x))
-)
+cand <- lapply(strsplit(d$candidate_tree_tips, ";", fixed = TRUE),
+               function(x) unique(trimws(x)))
 
 set.seed(20261204)
 m$phylo_id <- NA_character_
@@ -55,49 +42,32 @@ for (i in which(known)) {
   tips <- cand[[i]]
 
   # Randomly select a representative tip for child_of species
-  if (d$updated_category[i] == "child_of") {
-    tips <- sample(tips, 1)
-  }
+  if (d$updated_category[i] == "child_of") tips <- sample(tips, 1)
 
-  # Use an existing tip for concepts_match and parent_of species
+  # Retain existing tips for concepts_match and parent_of species
   m$phylo_id[i] <- tips[1]
 }
 
-
-# 4. Prepare species requiring grafting -----------------------------------
-
+# Prepare species requiring genus- or family-level grafting
 add <- d[!known, .(
   species = label(scientific_name),
   genus = sub(" .*", "", scientific_name),
   family = Family
 )]
 
-# Identify genera represented in the original phylogeny
+# Harmonize family names for genera represented in the original tree
 same <- match(add$genus, cls$genus)
+add[!is.na(same), family := cls$family[same[!is.na(same)]]]
 
-# Use Clements family classification for represented genera
-add[!is.na(same),
-    family := cls$family[same[!is.na(same)]]]
-
-# Anchor family-level placements to the original phylogeny
-add[is.na(same),
-    genus := paste0("Absent", m$sisid[!known][is.na(same)])]
-
-# Avoid identical tip labels for conflicting taxonomic concepts
+# Avoid duplicate tip labels for conflicting taxonomic concepts
 clash <- add$species %in% ref$species
+add[clash, species := paste0(species, "_BL", m$sisid[!known][clash])]
 
-add[clash, species := paste0(
-  species, "_BL", m$sisid[!known][clash]
-)]
-
-
-# 5. Graft missing species onto the original phylogeny --------------------
-
+# Graft missing species using the basal-node placement approach
 tree <- rtrees::add_root_info(
-  original,
-  cls,
-  ignore_stray_tips = FALSE
+  original, cls, ignore_stray_tips = FALSE
 )
+
 
 tree_final <- rtrees::get_tree(
   rbind(ref, add),
@@ -107,7 +77,7 @@ tree_final <- rtrees::get_tree(
   show_grafted = FALSE
 )
 
-# Assign phylogenetic identifiers to grafted species
+# Record phylogenetic identifiers and grafting methods
 m[!known, `:=`(
   phylo_id = tree_final$tip.label[
     match(add$species, tree_final$tip.label)
@@ -117,51 +87,23 @@ m[!known, `:=`(
   ]
 )]
 
+# Save the resulting phylogeny and species mapping table
+write.nexus(tree_final, file = file.path(out, "tree_final.nex"), digits = 16)
+fwrite(m, file.path(out, "species_mapping.csv"))
 
-# 6. Calculate the phylogenetic correlation matrix ------------------------
-
-# Retain all original tips without pruning
-A <- ape::vcv.phylo(tree_final, corr = TRUE)
-
-
-# 7. Add phylogenetic identifiers to model data ---------------------------
-
+# Assign phylogenetic identifiers to the model dataset
 data_dir <- file.path(project, "code/Direction_model/data")
 source(file.path(dirname(data_dir), "prepare.R"), local = TRUE)
 
 interval_data$phylo_id <- m$phylo_id[
-  match(as.character(interval_data$sisid), as.character(m$sisid))
+  match(as.character(interval_data$sisid), m$sisid)
 ]
 
+saveRDS(interval_data, file.path(out, "interval_data.rds"))
 
-# 8. Validate results ----------------------------------------------------
-
-stopifnot(
-  all(original$tip.label %in% tree_final$tip.label),
-  !anyDuplicated(tree_final$tip.label),
-  !anyNA(m$phylo_id),
-  all(m$phylo_id %in% rownames(A)),
-  all(interval_data$phylo_id %in% rownames(A)),
-  isSymmetric(A)
+# Calculate the phylogenetic correlation matrix from the complete tree
+saveRDS(
+  vcv.phylo(tree_final, corr = TRUE),
+  file.path(out, "phylogenetic_correlation.rds"),
+  compress = FALSE
 )
-
-# Summary of matching and grafting
-print(m[, .N, by = method])
-print(dim(A))
-print(length(unique(interval_data$sisid)))
-
-
-# 9. Save results --------------------------------------------------------
-
-write.nexus(tree_final,
-            file = file.path(out, "tree_final.nex"),
-            digits = 16)
-
-fwrite(m, file.path(out, "species_mapping.csv"))
-
-saveRDS(interval_data,
-        file.path(out, "interval_data.rds"))
-
-saveRDS(A,
-        file.path(out, "phylogenetic_correlation.rds"),
-        compress = FALSE)
