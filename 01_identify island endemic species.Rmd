@@ -110,7 +110,7 @@ log_msg <- function(...) {
 # Outer query:
 #   Reads all BirdLife range polygons for those selected species.
 # Keep extant, native, resident or breeding polygons only.
-range_filter <- "presence = 1 AND origin = 1 AND seasonal IN (1, 2)"
+range_filter <- "presence = 1 AND origin IN (1, 2) AND seasonal IN (1, 2)"
 bird_query <- sprintf("
   SELECT sisid, sci_name, geom FROM all_species
   WHERE %s AND sisid IN (
