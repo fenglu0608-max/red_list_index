@@ -1,0 +1,28 @@
+library(sf)
+
+gis_dir <- path.expand("~/island_bird_project/data/vectors/island_buffers")
+input <- file.path(gis_dir, "islands_before_1km.gpkg")
+output <- file.path(gis_dir, "islands_buffer_plus1km.gpkg")
+
+# Read the island boundaries and use the same projection as the earlier buffer.
+islands <- st_read(input, quiet = TRUE)
+stopifnot(nrow(islands) == 7850L, st_crs(islands) == st_crs(4326))
+islands <- st_geometry(islands) |> st_transform(3857) |> st_make_valid()
+stopifnot(!any(st_is_empty(islands)))
+
+world_bbox <- st_as_sfc(st_bbox(
+  c(xmin = -20037508, ymin = -20037508, xmax = 20037508, ymax = 20037508),
+  crs = st_crs(3857)
+))
+
+# Expand each island by 1,000 projected metres and merge overlapping buffers.
+islands_buffer <- islands |>
+  st_buffer(dist = 1000, nQuadSegs = 30) |>
+  st_intersection(world_bbox) |>
+  st_union() |>
+  st_make_valid()
+
+stopifnot(length(islands_buffer) == 1L, !st_is_empty(islands_buffer),
+          st_is_valid(islands_buffer))
+st_write(st_sf(id = 1L, buffer_km = 1, geometry = islands_buffer), output)
+message("Finished: ", output)
