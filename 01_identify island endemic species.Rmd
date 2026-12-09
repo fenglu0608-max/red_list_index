@@ -3,7 +3,7 @@
 # ============================================================
 #
 # Purpose:
-#   Overlay native resident/breeding BirdLife ranges with islands and mainland.
+#   Overlay resident/breeding BirdLife ranges with islands and mainland.
 #   Calculate overlap areas and classify species under four threshold settings.
 #
 # Land definitions:
@@ -23,7 +23,7 @@
 #
 # Inputs under ~/island_bird_project:
 #   data/species/BOTW_2025.gpkg: layer all_species.
-#   data/vectors/global_islands_rli.gpkg: layer global_islands_rli.
+#   data/vectors/global_island_category.gpkg: layer global_island_category.
 #   data/vectors/GlbIslands.gdb: layer Mainlands.
 #
 # Outputs under output/global_island_threshold_sensitivity_chunks:
@@ -66,12 +66,12 @@ project_dir <- path.expand("~/island_bird_project")
 
 bird_path <- file.path(project_dir, "data", "species", "BOTW_2025.gpkg")
 mainland_gdb <- file.path(project_dir, "data", "vectors", "GlbIslands.gdb")
-island_gpkg <- file.path(project_dir, "data", "vectors", "global_islands_rli.gpkg")
+island_gpkg <- file.path(project_dir, "data", "vectors", "global_island_category.gpkg")
 
-island_layer <- "global_islands_rli"
+island_layer <- "global_island_category"
 
 out_dir <- file.path(project_dir, "output")
-chunk_out_dir <- file.path(out_dir, "global_island_threshold_sensitivity_chunks")
+chunk_out_dir <- file.path(out_dir, "global_island_threshold_sensitivity_chunks_new_category_origin_1_2")
 
 dir.create(chunk_out_dir, showWarnings = FALSE, recursive = TRUE)
 
@@ -85,7 +85,7 @@ equal_area_crs <- 6933
 
 # BirdLife filters:
 # presence = 1 keeps extant ranges.
-# origin = 1 keeps native ranges.
+# Keep origin codes 1 and 2.
 # seasonal = 1 and 2 keep resident and breeding ranges.
 
 array_id <- as.integer(Sys.getenv("SLURM_ARRAY_TASK_ID", "1"))
@@ -109,7 +109,7 @@ log_msg <- function(...) {
 #
 # Outer query:
 #   Reads all BirdLife range polygons for those selected species.
-# Keep extant, native, resident or breeding polygons only.
+# Keep extant resident or breeding polygons only.
 range_filter <- "presence = 1 AND origin IN (1, 2) AND seasonal IN (1, 2)"
 bird_query <- sprintf("
   SELECT sisid, sci_name, geom FROM all_species
