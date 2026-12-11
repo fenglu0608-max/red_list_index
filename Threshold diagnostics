@@ -16,6 +16,7 @@ species <- fread(species_file, na.strings = c("", "NA"))
 class_levels <- c("Island species", "Island-continent shared", "Continent species")
 class_cols <- c("Island species" = "#0072B2",
                 "Island-continent shared" = "#CC79A7",
+                "Continent species" = "#E69F00")
 
 # 2. Prepare data
 plot_dat <- species %>%
@@ -41,7 +42,6 @@ plot_dat <- species %>%
       manual_island ~ 0, TRUE ~ NA_real_)
   )
 
-
 # 3. Thresholds and figure settings
 area_thresholds <- c(1, 5, 10)
 prop_thresholds <- c(.99, .95, .90)
@@ -58,9 +58,9 @@ matrix_text_size <- 3.8
 matrix_axis_size <- 4
 
 # Right panel layout
-cell_size <- 1.20
-matrix_down <- 0.85
-legend_y <- 5.90
+cell_size <- 1.40
+matrix_down <- 1.65
+legend_y <- 4.80
 legend_spacing <- 0.60
 area_gap <- 0.54
 matrix_left <- 0.50
@@ -92,7 +92,7 @@ for (side in c("Mainland", "Island")) {
   grid <- expand.grid(area = area_thresholds, prop = prop_thresholds)
   grid$n <- colSums(
     outer(plot_dat[[opposite]], grid$area, "<") &
-    outer(plot_dat[[focal]], grid$prop, ">"), na.rm = TRUE)
+      outer(plot_dat[[focal]], grid$prop, ">"), na.rm = TRUE)
   
   # Matrix coordinates
   grid$x <- matrix_left + (match(grid$area, area_thresholds) - .5) * cell_size
@@ -162,7 +162,7 @@ for (side in c("Mainland", "Island")) {
               x = matrix_left + .30, hjust = 0,
               size = legend_text_size, family = font_family) +
     scale_colour_manual(values = class_cols) +
-    coord_fixed(xlim = c(-1.45, 5.40), ylim = c(-1.50, 8.50),
+    coord_fixed(xlim = c(-1.45, 5.40), ylim = c(-2.60, 9.60),
                 expand = FALSE, clip = "off") +
     theme_void(base_family = font_family) +
     theme(legend.position = "none", plot.margin = margin(5, 12, 5, 0))
@@ -185,5 +185,4 @@ for (side in c("Mainland", "Island")) {
 
 p_mainland
 p_island
-
 
