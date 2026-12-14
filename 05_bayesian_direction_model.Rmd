@@ -1,0 +1,44 @@
+library(brms)
+
+interval_data <- readRDS("interval_data.rds")
+A <- readRDS("A.rds")
+
+formula_direction <- bf(
+  direction ~ start_status + z_interval_length + z_absolute_latitude +
+    distribution_group * (z_log_range + z_log_body_mass + z_hwi +
+      z_habitat_breadth + z_residual_generation_length) +
+    (1 | sisid) + (1 | gr(phylo_id, cov = A))
+)
+family_direction <- categorical(link = "logit", refcat = "Stable")
+priors_direction <- c(
+  prior(normal(0, 1), class = "b", dpar = "muImprovement"),
+  prior(normal(0, 1), class = "b", dpar = "muDeterioration"),
+  prior(student_t(3, 0, 2.5), class = "Intercept", dpar = "muImprovement"),
+  prior(student_t(3, 0, 2.5), class = "Intercept", dpar = "muDeterioration"),
+  prior(exponential(1), class = "sd", dpar = "muImprovement"),
+  prior(exponential(1), class = "sd", dpar = "muDeterioration")
+)
+
+out <- file.path("results",paste0("phylo_",Sys.getenv("SLURM_JOB_ID",format(Sys.time(),"%Y%m%d-%H%M%S"))))
+dir.create(out,recursive=TRUE)
+if (nzchar(Sys.getenv("CMDSTAN"))) cmdstanr::set_cmdstan_path(Sys.getenv("CMDSTAN"))
+fit <- brm(
+  formula = formula_direction,
+  data = interval_data,
+  family = family_direction,
+  prior = priors_direction,
+  data2 = list(A = A),
+  backend = "cmdstanr",
+  chains = 4,
+  cores = 4,
+  iter = 4000,
+  warmup = 2000,
+  seed = 123,
+  control = list(adapt_delta = 0.95, max_treedepth = 10),
+  file = file.path(out, "model")
+)
+
+capture.output(summary(fit),file=file.path(out,"summary.txt"))
+write.csv(fixef(fit),file.path(out,"fixed_effects.csv"))
+write.csv(fit$fit$diagnostic_summary(),file.path(out,"diagnostics.csv"),row.names=FALSE)
+capture.output(sessionInfo(),file=file.path(out,"session.txt"))
