@@ -1,0 +1,81 @@
+library(brms)
+library(data.table)
+library(dplyr)
+
+root <- path.expand("~/Nutstore Files/.symlinks/坚果云/RLI rerun")
+phylo_dir <- file.path(root, "phylogeny", "rtrees_real_genus")
+
+
+intervals <- fread(file.path(root, "species_intervals.csv"),
+                   select = c("sisid", "distribution_group", "direction", "cat_start", "interval_length"))
+mapping <- fread(file.path(phylo_dir, "species_mapping.csv"), select = c("sisid", "phylo_id"))
+groups <- c("Island species", "Continent species", "Island-continent shared")
+z <- function(x) as.numeric(scale(x))
+
+
+traits <- fread(file.path(root, "trait_bird_distribution.csv")) %>%
+  select(sisid, historical_range_area_km2, body_mass_g, generation_length_years,
+         hand_wing_index, habitat_breadth, absolute_latitude) %>%
+  filter(complete.cases(.), historical_range_area_km2 > 0,
+         body_mass_g > 0, generation_length_years > 0)
+
+generation_model <- lm(log10(generation_length_years) ~ log10(body_mass_g), data = traits)
+traits <- traits %>%
+  transmute(
+    sisid,
+    z_log_range = z(log10(historical_range_area_km2)),
+    z_log_body_mass = z(log10(body_mass_g)),
+    z_hwi = z(hand_wing_index),
+    z_habitat_breadth = z(habitat_breadth),
+    z_residual_generation_length = z(residuals(generation_model)),
+    z_absolute_latitude = z(absolute_latitude)
+  )
+
+interval_data <- intervals %>%
+  inner_join(traits, by = "sisid") %>%
+  left_join(mapping, by = "sisid") %>%
+  mutate(
+    direction = factor(direction, levels = c("Stable", "Improvement", "Deterioration")),
+    distribution_group = factor(distribution_group, levels = groups),
+    start_status = factor(cat_start),
+    z_interval_length = z(interval_length),
+    sisid = factor(sisid),
+    phylo_id = factor(phylo_id)
+  )
+
+
+ids <- levels(interval_data$phylo_id)
+A <- readRDS(file.path(phylo_dir, "phylogenetic_covariance.rds"))
+A <- cov2cor(A[ids, ids, drop = FALSE])
+
+formula_direction <- bf(
+  direction ~ start_status + z_interval_length + z_absolute_latitude +
+    distribution_group * (z_log_range + z_log_body_mass + z_hwi +
+      z_habitat_breadth + z_residual_generation_length) +
+    (1 | sisid) + (1 | gr(phylo_id, cov = A))
+)
+family_direction <- categorical(link = "logit", refcat = "Stable")
+priors_direction <- c(
+  prior(normal(0, 1), class = "b", dpar = "muImprovement"),
+  prior(normal(0, 1), class = "b", dpar = "muDeterioration"),
+  prior(student_t(3, 0, 2.5), class = "Intercept", dpar = "muImprovement"),
+  prior(student_t(3, 0, 2.5), class = "Intercept", dpar = "muDeterioration"),
+  prior(exponential(1), class = "sd", dpar = "muImprovement"),
+  prior(exponential(1), class = "sd", dpar = "muDeterioration")
+)
+
+out <- file.path(root,"results",paste0("phylo_",Sys.getenv("SLURM_JOB_ID",format(Sys.time(),"%Y%m%d-%H%M%S"))))
+dir.create(out,recursive=TRUE)
+if (nzchar(Sys.getenv("CMDSTAN"))) cmdstanr::set_cmdstan_path(Sys.getenv("CMDSTAN"))
+fit <- brm(formula_direction, data=interval_data, family=family_direction,
+  prior=priors_direction, data2=list(A=A), backend="cmdstanr",
+  chains=if(pilot) 1 else 4, cores=if(pilot) 1 else 4,
+  iter=if(pilot) 40 else 4000, warmup=if(pilot) 20 else 2000,
+  seed=123, refresh=if(pilot) 1 else 50,
+  control=list(adapt_delta=.95,max_treedepth=10),
+  file=file.path(out,"model"))
+capture.output(summary(fit),file=file.path(out,"summary.txt"))
+write.csv(fixef(fit),file.path(out,"fixed_effects.csv"))
+write.csv(fit$fit$diagnostic_summary(),file.path(out,"diagnostics.csv"),row.names=FALSE)
+capture.output(sessionInfo(),file=file.path(out,"session.txt"))
+
