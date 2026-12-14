@@ -1,0 +1,160 @@
+library(data.table)
+library(ggplot2)
+library(patchwork)
+
+# 1. Set working directory and load data
+root <- path.expand("~/Nutstore Files/.symlinks/坚果云/RLI rerun")
+out <- file.path(root, "net_change")
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+
+bird_species <- fread(file.path(root, "species_category.csv"),
+                      select = c("sisid", "land_distribution_class_all_islands"))
+setnames(bird_species, c("TaxonID", "group"))
+
+genuine_events <- fread(file.path(root,
+                                  "06_genuine_change_1988_2026_2020_conflicts_removed.csv"))
+
+# 2. Calculate total species numbers by distribution group
+group_totals <- bird_species[, .(total = .N), by = group]
+groups <- c("Island species", "Continent species", "Island-continent shared")
+print(group_totals)
+
+
+# 3. Calculate species-level net category changes
+setorder(genuine_events, TaxonID, gen_change_start_year, gen_change_end_year)
+
+species_net_changes <- genuine_events[, .(
+  species = first(Species_2026), start = first(cat_start),
+  end = last(cat_end), events_n = .N), by = TaxonID]
+
+species_net_changes <- merge(species_net_changes, bird_species, by = "TaxonID")
+
+category_weights <- c(LC = 0, NT = 1, VU = 2, EN = 3, CR = 4,
+                      `CR(PE)` = 5, `CR(PEW)` = 5, EW = 5, EX = 5)
+
+species_net_changes[, direction := sign(category_weights[end] - category_weights[start])]
+print(table(species_net_changes$direction))
+fwrite(species_net_changes, file.path(out, "all_event_species.csv"))
+
+# 4. Classify net change direction and magnitude
+species_net_changes <- species_net_changes[direction != 0]
+species_net_changes[, `:=`(start_formal = sub("\\(.*$", "", start),
+                           end_formal = sub("\\(.*$", "", end),
+                           levels_crossed = abs(category_weights[end] - category_weights[start]))]
+
+stopifnot(!anyDuplicated(species_net_changes$TaxonID),
+          !anyNA(species_net_changes$levels_crossed))
+
+species_net_changes[, magnitude := fifelse(levels_crossed == 1, "1 level",
+                                           fifelse(levels_crossed == 2, "2 levels", "3+ levels"))]
+species_net_changes[, change := fifelse(direction < 0, "Improvement", "Deterioration")]
+species_net_changes[, band := fifelse(start_formal %in% c("LC", "NT") &
+                                        end_formal %in% c("LC", "NT"),
+                                      "LC-NT only", "Involving VU-EX")]
+species_net_changes[, main_key := paste(change, band, sep = ": ")]
+
+# 5. Define plot colors
+main_colors <- c("Improvement: Involving VU-EX" = "#96C981",
+                 "Improvement: LC-NT only" = "#D5E9C3",
+                 "Deterioration: Involving VU-EX" = "#DE686B",
+                 "Deterioration: LC-NT only" = "#F3BCB6")
+level_colors <- c("1 level" = "#FADB96", "2 levels" = "#F5A344", "3+ levels" = "#C65A19")
+
+# 6. Calculate stacked bar segments
+make_segments <- function(column, keys) {
+  segment_data <- species_net_changes[, .(n = .N), by = c("group", "direction", column)]
+  setnames(segment_data, column, "key")
+  segment_data <- merge(segment_data, group_totals, by = "group")
+  segment_data[, `:=`(pct = 100 * n / total, x = match(group, groups), ord = match(key, keys))]
+  setorder(segment_data, x, direction, ord)
+  segment_data[, prior := shift(cumsum(pct), fill = 0), by = .(group, direction)]
+  segment_data[, `:=`(ymin = ifelse(direction < 0, prior, -prior - pct),
+                      ymax = ifelse(direction < 0, prior + pct, -prior))]
+  return(segment_data)
+}
+
+category_segments <- make_segments("main_key", names(main_colors))
+level_segments <- make_segments("magnitude", rev(names(level_colors)))
+
+# 7. Calculate direction totals and check consistency
+direction_totals <- category_segments[, .(n = sum(n), pct = sum(pct), total = first(total)),
+                                      by = .(group, x, direction)]
+
+segment_consistency <- merge(
+  category_segments[, .(n = sum(n)), by = .(group, direction)],
+  level_segments[, .(n = sum(n)), by = .(group, direction)],
+  by = c("group", "direction"), all = TRUE)
+
+stopifnot(!anyNA(segment_consistency$n.x), !anyNA(segment_consistency$n.y),
+          all(segment_consistency$n.x == segment_consistency$n.y))
+
+direction_totals[, `:=`(y = ifelse(direction < 0, pct + .10, -pct - .10),
+                        label = sprintf("%d (%.1f%%)", n, pct),
+                        vjust = ifelse(direction < 0, 0, 1))]
+
+# 8. Create the main plot
+main_plot <- ggplot() +
+  geom_hline(yintercept = 0, colour = "#444444", linewidth = .4) +
+  geom_rect(data = category_segments,
+            aes(xmin = x-.30, xmax = x+.30, ymin = ymin, ymax = ymax, fill = key),
+            colour = "white", linewidth = .25) +
+  geom_rect(data = level_segments,
+            aes(xmin = x+.34, xmax = x+.43, ymin = ymin, ymax = ymax, fill = key), colour = NA) +
+  geom_text(data = direction_totals, aes(x = x, y = y, label = label, vjust = vjust),
+            size = 3.5, fontface = "bold") +
+  scale_fill_manual(values = c(main_colors, level_colors), guide = "none") +
+  scale_x_continuous(breaks = 1:3, labels = c("Island\nspecies", "Continent\nspecies",
+                                              "Island-continent\nshared"), limits = c(.46, 3.54), expand = c(0, 0)) +
+  scale_y_continuous(
+    breaks = -floor(max(direction_totals[direction > 0, pct]) + .2):ceiling(max(direction_totals[direction < 0, pct])),
+    limits = c(-max(direction_totals[direction > 0, pct]) - .65,
+               ceiling(max(direction_totals[direction < 0, pct])) + .35),
+    labels = function(x) paste0(abs(x), "%"), expand = c(0, 0)) +
+  labs(x = NULL, y = "Species with net Red List category change (%)") +
+  theme_classic(base_size = 11, base_family = "Arial") +
+  theme(axis.line.x = element_blank(), axis.ticks.x = element_blank(),
+        axis.text = element_text(colour = "black"), panel.grid.major.y = element_blank(),
+        plot.margin = margin(10, 8, 10, 5))
+
+# 9. Create the legend
+legend_data <- data.table(
+  fill_key = c(names(main_colors), names(level_colors)),
+  y = c(8.8, 8.0, 7.2, 6.4, 4.4, 3.6, 2.8)
+)
+setnames(legend_data, "fill_key", "key")
+legend_data[, label := c("Improvement (VU or higher)", "Improvement (LC–NT only)",
+                         "Deterioration (VU or higher)", "Deterioration (LC–NT only)", names(level_colors))]
+
+legend_plot <- ggplot(legend_data) +
+  geom_rect(aes(xmin = 0, xmax = .17, ymin = y-.25, ymax = y+.25, fill = key)) +
+  geom_text(aes(x = .24, y = y, label = label), hjust = 0, size = 3.1, family = "Arial") +
+  annotate("text", x = 0, y = 9.6, label = "Net change", hjust = 0, size = 3.5, fontface = "bold") +
+  annotate("text", x = 0, y = 5.3, label = "Category levels crossed", hjust = 0, size = 3.5, fontface = "bold") +
+  scale_fill_manual(values = c(main_colors, level_colors), guide = "none") +
+  coord_cartesian(xlim = c(0, 2.7), ylim = c(0, 11), clip = "off") +
+  theme_void() + theme(plot.margin = margin(10, 10, 10, 0))
+
+final_plot <- main_plot + legend_plot + plot_layout(widths = c(3.2, 1.35))
+
+# 10. Export figures
+for (extension in c("png", "svg")) {
+  plot_device <- switch(extension, png = ragg::agg_png, svg = svglite::svglite)
+  ggsave(file.path(out, paste0("net_change_with_levels.", extension)),
+         final_plot, width = 11.6, height = 6.2, device = plot_device, dpi = 300, bg = "white")
+}
+
+grDevices::quartz(type = "pdf", file = file.path(out, "net_change_with_levels.pdf"),
+                  width = 11.6, height = 6.2)
+print(final_plot)
+dev.off()
+
+ggsave(file.path(out, "preview.png"), final_plot, width = 11.6, height = 6.2,
+       device = ragg::agg_png, dpi = 120, bg = "white")
+
+# 11. Export summary tables
+fwrite(species_net_changes, file.path(out, "species_net_changes.csv"))
+fwrite(level_segments, file.path(out, "levels_summary.csv"))
+direction_totals[, change := fifelse(direction < 0, "Improvement", "Deterioration")]
+print(direction_totals[, .(group, change, n, total, pct)])
+fwrite(direction_totals, file.path(out, "direction_totals.csv"))
+fwrite(category_segments, file.path(out, "category_summary.csv"))
