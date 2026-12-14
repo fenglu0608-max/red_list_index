@@ -101,9 +101,7 @@ interval_data$phylo_id <- m$phylo_id[
 
 saveRDS(interval_data, file.path(out, "interval_data.rds"))
 
-# Calculate the phylogenetic correlation matrix from the complete tree
-saveRDS(
-  vcv.phylo(tree_final, corr = TRUE),
-  file.path(out, "phylogenetic_correlation.rds"),
-  compress = FALSE
-)
+A <- ape::vcv.phylo(tree_final, corr = FALSE)
+
+saveRDS(A, file.path(out, "phylogenetic_covariance.rds"),
+        compress = FALSE)
