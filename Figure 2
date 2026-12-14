@@ -1,0 +1,108 @@
+library(data.table)
+library(ragg)
+
+root <- path.expand("~/Nutstore Files/.symlinks/坚果云/RLI rerun")
+out <- file.path(root, "top_genera_20261214")
+dir.create(out, showWarnings = FALSE)
+birds <- fread(file.path(root, "species_category.csv"))
+events <- fread(file.path(root, "06_genuine_change_1988_2026_2020_conflicts_removed.csv"))
+top_n <- c(Island=10, Continent=10, Shared=15)
+min_species <- 3
+w <- c(LC=0, NT=1, VU=2, EN=3, CR=4, "CR(PE)"=5, "CR(PEW)"=5, EW=5, EX=5)
+
+
+setorder(events, TaxonID, gen_change_start_year, gen_change_end_year)
+net <- events[, .(start=first(cat_start), end=last(cat_end)), by=.(sisid=TaxonID)]
+net[, delta := w[end] - w[start]]
+net[, risk := ifelse(delta > 0, w[end], w[start])]
+s <- merge(birds[, .(sisid, genus=sub(" .*", "", trimws(sci_name)),
+                     group=land_distribution_class_all_islands)], net, by="sisid", all.x=TRUE)
+s[is.na(start), delta := 0]
+
+
+g <- s[, .(
+  region=if (all(group=="Island species")) "Island" else
+         if (all(group=="Continent species")) "Continent" else "Shared",
+  total=.N, D=sum(delta>0), I=sum(delta<0),
+  d1=sum(delta>0 & risk<=1), d2=sum(delta>0 & risk %in% 2:3), d3=sum(delta>0 & risk>=4),
+  i1=sum(delta<0 & risk<=1), i2=sum(delta<0 & risk %in% 2:3), i3=sum(delta<0 & risk>=4),
+  level1=sum(abs(delta)==1), level2=sum(abs(delta)==2), level3=sum(abs(delta)>=3)
+), by=genus]
+g[, changed := D+I]
+g[, pct := 100*changed/total]
+setorder(g, region, -pct, -changed, genus)
+top <- g[total>=min_species & changed>0, head(.SD,top_n[[.BY$region]]), by=region]
+fwrite(top, file.path(out,"top_genera.csv"))
+fwrite(g, file.path(out,"all_genera.csv"))
+
+
+cols <- c("#F3BCB8","#E69E9C","#DD696B","#D5E9C3","#B5D8A2","#96CA80",
+          "#FADB96","#F5A344","#C65A19")
+ink <- c("#236572","#92632F","#665C78")
+xy <- function(a,r) cbind(r*cospi(a/180),r*sinpi(a/180))
+radius <- function(p) .61 + .013*p
+stack <- function(a,b,values,total,palette) {
+  angle <- seq(a,b,length.out=30)
+  r <- radius(100*c(0,cumsum(values))/total)
+  for(k in which(values>0))
+    polygon(rbind(xy(angle,r[k]),xy(rev(angle),r[k+1])),col=palette[k],border="white",lwd=.55)
+}
+draw <- function(){
+  par(mar=rep(0,4),family="sans",fg="#383838")
+  plot.new()
+  plot.window(c(-2.39,3.11),c(-2.32,2.14),asp=1,xaxs="i",yaxs="i")
+  for(t in seq(20,100,20)){
+    text(0,radius(t),paste0(t,"%"),cex=.85)
+  }
+  width <- (360-3*12)/nrow(top)
+  a <- 84
+  rect(1.67,-.87,3.10,.65,col="white",border=NA)
+  for(j in 1:3){
+    reg <- names(top_n)[j]
+    d <- top[region==reg]
+    b <- a-width*nrow(d)
+    
+    ticks <- seq(20, 100, 20)
+    for (t in ticks[ticks <= max(d$pct)]) {
+      lines(xy(seq(a,b,length.out=240),radius(t)),col="#DEDEDE",lwd=.8)
+    }
+    lines(xy(seq(a,b,length.out=200),.585),col=ink[j],lwd=3)
+    pos <- xy((a+b)/2,.36)
+    text(pos[1],pos[2]+.035,reg,col=ink[j],font=2,cex=1.02)
+    text(pos[1],pos[2]-.045,paste(nrow(d),"genera"),cex=.8)
+    for(i in seq_len(nrow(d))){
+      z <- d[i]
+      ang <- a-(i-.5)*width
+      stack(ang+.46*width,ang-.34*width,unlist(z[,d1:i3]),z$total,cols[1:6])
+      stack(ang-.35*width,ang-.46*width,unlist(z[,level1:level3]),z$total,cols[7:9])
+      left <- cospi(ang/180)<0
+      pos <- xy(ang,radius(z$pct)+.028)
+      lab <- bquote(atop(italic(.(z$genus)),plain(.(sprintf("D%d  I%d",z$D,z$I)))))
+      text(pos[1],pos[2],lab,adj=c(as.numeric(left),.5),srt=ang+180*left,cex=.78)
+    }
+    a <- b-12
+  }
+  rect(1.67,-.87,3.10,.65,col="white",border=NA)
+  for(j in 1:3){
+    y <- .52-(j-1)*.52
+    text(1.71,y,c("Deterioration","Improvement","Category levels crossed")[j],adj=0,font=2)
+    if(j<3) text(1.71,y-.10,c("Final category","Starting category")[j],adj=0,cex=.86)
+    for(k in 1:3){
+      x <- 1.71+(k-1)*.43
+      rect(x,y-.25,x+.075,y-.16,col=cols[3*(j-1)+k],border=NA)
+      label <- if(j==3) c("1 level","2 levels","3+ levels") else c("LC/NT","VU/EN","CR/EW/EX")
+      text(x+.095,y-.205,label[k],adj=0,cex=.78)
+    }
+  }
+}
+agg_png(file.path(out,"top_genera.png"),width=15,height=12.2,units="in",res=300)
+draw()
+dev.off()
+pdf(file.path(out,"top_genera.pdf"),width=15,height=12.2,useDingbats=FALSE)
+draw()
+dev.off()
+print(top[,.(region,genus,total,D,I,pct)])
+
+svglite::svglite(file.path(out, "top_genera.svg"), width = 15, height = 12.2)
+draw()
+dev.off()
